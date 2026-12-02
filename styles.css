@@ -80,6 +80,10 @@ html,body{
 .tag-typhoon{
     background:var(--color-typhoon, #FF8C00)
 }
+.tag-status{
+    background:#fff;
+    color:#000
+}
 .content-wrap{
     flex:1;
     -webkit-flex:1;
@@ -194,6 +198,9 @@ html,body{
 }
 .typhoon-item{
     color:var(--color-typhoon, #FF8C00)
+}
+.status-item{
+    color:#fff
 }
 .app-info-item .line-text{
     font-size:clamp(16px,2vw,28px);

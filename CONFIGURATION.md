@@ -19,6 +19,19 @@
 | `WHEWS_TOKEN` | WHEWS WAuth 连接令牌 | `""` | 格式 `wat_xxxxxxxx`，在 <https://auth.beecld.com> 获取。缺失或无效时连接以关闭码 `4401` 断开并停止重连 |
 | `WHEWS_WS_ALL` | WHEWS 聚合 WebSocket 地址 | `wss://api.2v8.cn/ws/all` | 包含 CEA/CEA-PR/CENC/海啸/气象，不含台风 |
 
+### 1.1 应用版本与状态页配置
+
+| 配置项 | 说明 | 默认值 | 备注 |
+|--------|------|--------|------|
+| `APP_VERSION` | 当前应用版本 | `"1.4.3.a2"` | 需与 `CHANGELOG.md` 最新版本保持一致，用于更新检查 |
+| `UPDATE_CHECK` | 启动时是否检查 GitHub 最新发行版 | `true` | 设为 `false` 可关闭更新检查 |
+| `UPDATE_API` | GitHub Releases API 地址 | `https://api.github.com/repos/WinHCD/OBS-EEW-Subtitles/releases?per_page=20` | 自动包含正式版与预发布版，取版本号最高者；无鉴权请求，受 GitHub 限流影响 |
+| `STATUS_CHECK_DELAY` | 启动状态页判定等待时间 | `4000` | 毫秒，打开后立即显示状态页，约 4 秒内完成判定 |
+| `KEY_EXPIRE_WARN_DAYS` | 密钥到期预警阈值 | `7` | 天，剩余有效期不足该值时提示 |
+| `JIAN_TOKEN_VALID_DAYS` | Jian 长期 Token 有效期 | `180` | 天；优先使用换票接口返回的 `refresh_expires_at`，未获取到时按首次使用时间 + 180 天估算 |
+
+> 打开页面后立即显示运行状态页（页面索引 `7`），约 4 秒内完成更新、密钥和初始化判定。结果按普通页面规则展示：内容较短时停留 `NO_OVERFLOW_DELAY` 后翻页，内容过长时滚动完整播放完再翻页；本次会话不再显示该页。密钥只显示状态，不显示任何 Token 字符。
+
 ### 2. 烈度速报配置
 
 | 配置项 | 说明 | 默认值 | 备注 |
@@ -63,6 +76,7 @@
 | `PAGE_ENABLED[4]` | 气象预警页面启用状态 | `true` | 设置为 `false` 时，气象预警页面将被禁用 |
 | `PAGE_ENABLED[5]` | 台风信息页面启用状态 | `true` | 设置为 `false` 时，台风信息页面将被禁用 |
 | `PAGE_ENABLED[6]` | 应用信息页面启用状态 | `true` | 设置为 `false` 时，应用信息页面将被禁用 |
+| `PAGE_ENABLED[7]` | 运行状态页面启用状态 | `true` | 仅启动时显示一次，之后自动禁用；设为 `false` 可跳过启动状态页 |
 
 ### 6. 烈度速报筛选配置
 
@@ -90,6 +104,7 @@
 | 4 | 气象预警 | #9370DB (中紫色) |
 | 5 | 台风信息 | #FF8C00 (橙色) |
 | 6 | 应用信息 | #fff (白色) |
+| 7 | 运行状态 | #fff (白色) |
 
 > **注意**：
 > - 气象预警页面的标签背景色会根据预警级别动态变化（红/橙/黄/蓝），断开连接或数据源故障时会自动恢复为默认紫色。
@@ -118,7 +133,7 @@
 - NowQuake 连接失败时：`"auto"` 模式自动切换到 Jian；`"nowquake"` 模式停止重连并显示提示
 - `MAX_WS_RECONNECT` 设置为 `0` 时，WebSocket 连接将无限重连；设置为大于 0 的值时，达到该次数后停止重连
 - 台风信息页（台风实况）数据来自 Jian Project 台风 HTTP 接口（`TYPHOON_API`），与主数据源无关
-- WHEWS 数据源需要先配置 `WHEWS_TOKEN`（WAuth 连接令牌），否则连接以 `4401` 关闭并停止重连
+- WHEWS 数据源需要先配置 `WHEWS_TOKEN`（WAuth 连接令牌），否则连接以 `4401` 关闭并停止重连；同一令牌连接数超限时以 `4008` 关闭，会退避后自动重试
 - Jian 数据源需要配置 `JIAN_REFRESH_TOKEN`（长期 Token），脚本会自动换取约 1 小时有效的访问令牌并续期
 - Jian 的 `/all` 聚合流不含烈度速报，项目会额外建立一路 `/cenc-ir` 连接；一个长期 Token 默认最多 3 路并发
 
@@ -147,6 +162,14 @@
 
 ```javascript
 const CONFIG = {
+    // 应用版本与状态页配置
+    APP_VERSION: "1.4.3.a2",
+    UPDATE_CHECK: true,
+    UPDATE_API: "https://api.github.com/repos/WinHCD/OBS-EEW-Subtitles/releases?per_page=20",
+    STATUS_CHECK_DELAY: 4000,
+    KEY_EXPIRE_WARN_DAYS: 7,
+    JIAN_TOKEN_VALID_DAYS: 180,
+
     // 数据源配置
     DATA_SOURCE: "wolfx",
     WOLFX_WS_ALL: "wss://ws-api.wolfx.jp/all_eew",
@@ -192,7 +215,8 @@ const CONFIG = {
         3: true, // 海啸预警
         4: true, // 气象预警
         5: true, // 台风信息
-        6: true  // 应用信息
+        6: true, // 应用信息
+        7: true  // 运行状态（仅启动时显示一次，之后自动禁用）
     },
 
     // 烈度速报筛选配置
@@ -212,7 +236,8 @@ const PAGE_COLOR_MAP = {
     3: "#32CD32",
     4: "#9370DB",
     5: "#FF8C00",
-    6: "#fff"
+    6: "#fff",
+    7: "#fff"
 };
 
 const ONE_DAY = 24 * 60 * 60 * 1000;

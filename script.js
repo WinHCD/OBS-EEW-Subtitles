@@ -1,4 +1,8 @@
-let currentPage=0,totalPage=7,pageTurning=false;
+let currentPage=0,totalPage=8,pageTurning=false;
+const STATUS_PAGE=7; // 运行状态页（启动时检测到更新或异常后才参与轮播）
+let statusPageShown=false; // 启动状态页是否已完成判定
+let updateCheckState={ status: "idle", latest: "", url: "", error: null }; // 更新检查结果
+let jianAuthInfo=null; // Jian 换票接口返回的完整信息（用于读取长期 Token 到期字段）
 let timer=null,forcedTimer=null;
 let isForcedShow=false,isScrolling=false;
 let lastAlert="",lastMeasure="",lastIntensity="",lastTsunami="",lastWeather="",lastTyphoon="";
@@ -80,14 +84,16 @@ const dom={
         document.getElementById("tsunamiContentWrap"),
         document.getElementById("weatherContentWrap"),
         document.getElementById("typhoonContentWrap"),
-        document.getElementById("appInfoContentWrap")
+        document.getElementById("appInfoContentWrap"),
+        document.getElementById("statusContentWrap")
     ],
     alertTag:document.getElementById("alertTag"),
     measureTag:document.getElementById("measureTag"),
     intensityTag:document.getElementById("intensityTag"),
     tsunamiTag:document.getElementById("tsunamiTag"),
     weatherTag:document.getElementById("weatherTag"),
-    typhoonTag:document.getElementById("typhoonTag")
+    typhoonTag:document.getElementById("typhoonTag"),
+    statusTag:document.getElementById("statusTag")
 };
 
 /**
@@ -154,6 +160,7 @@ const dom={
     startTyphoonExpiryCheck(); // 启动台风信息过期检查定时器
     startNetworkMonitor();  // 启动网络状态监听器
     startPageLogic();       // 启动页面逻辑
+    startStartupStatus();  // 启动时立即显示运行状态页
     
     console.log("✅ 预警OBS版初始化完成（包含最终烈度速报解析逻辑）");
     console.log(`✅ 烈度速报数据源: ${isJianIntensitySource() ? "Jian" : "NowQuake"}`);
@@ -1741,7 +1748,7 @@ function initWhewsWss() {
                 const isBanned = event.code === 4403;
                 const message = isBanned
                     ? 'WHEWS连接被封禁，请等待解封或联系管理员'
-                    : 'WHEWS鉴权失败，请检查WHEWS_TOKEN配置';
+                    : 'WHEWS鉴权失败，请检查 WHEWS_TOKEN 是否有效（可能已过期或被吊销）';
                 whewsAuthFailed = true;
                 dataSourceStatus['whews'] = { connected: false, errorType: ERROR_TYPES.CONNECTION_REFUSED, errorMessage: message };
                 clearInterval(whewsPingTimer);
@@ -1749,6 +1756,18 @@ function initWhewsWss() {
                 whewsWebSocket = null;
                 showDataSourceError('whews', ERROR_TYPES.CONNECTION_REFUSED, message);
                 console.error(`❌ WHEWS连接关闭（${event.code}）：${message}，已停止重连`);
+                return;
+            }
+
+            // 令牌连接数超限（4008）：保留自动重连，提示关闭多余连接
+            if (event.code === 4008) {
+                const message = 'WHEWS令牌连接数超限，请关闭多余连接后将自动重试';
+                dataSourceStatus['whews'] = { connected: false, errorType: ERROR_TYPES.SERVER_UNAVAILABLE, errorMessage: message };
+                clearInterval(whewsPingTimer);
+                whewsPingTimer = null;
+                whewsWebSocket = null;
+                showDataSourceError('whews', ERROR_TYPES.SERVER_UNAVAILABLE, message);
+                console.error(`❌ WHEWS连接关闭（4008）：${message}`);
                 return;
             }
 
@@ -1933,6 +1952,7 @@ async function fetchJianAccessToken(force = false) {
 
     jianTokenPromise = (async () => {
         const data = await requestJianAuthToken("/api/access", refreshToken);
+        jianAuthInfo = data;
         jianAccessToken = data.token;
         const expiresSec = Number(data.expires_after_sec) || 3600;
         jianAccessExpireAt = Date.now() + expiresSec * 1000;
@@ -2414,6 +2434,8 @@ function handleJianTsunamiData(data, isInitial) {
 
     const level = data.level || "";
     const hasLevel = /红色|橙色|黄色|蓝色/.test(level);
+    const description = (data.description || "").trim();
+    const hasShock = data.magnitude !== undefined && data.magnitude !== null;
 
     const adaptedData = {
         id: data.id,
@@ -2423,7 +2445,8 @@ function handleJianTsunamiData(data, isInitial) {
             level: level
         },
         details: { batch: data.number || 1 },
-        shockInfo: (data.magnitude !== undefined && data.magnitude !== null) ? {
+        // 有公报正文时直接作为正文，不再拼接 shockInfo
+        shockInfo: (!description && hasShock) ? {
             shockTime: formatJianTime(data.originTime),
             placeName: data.place || "未知位置",
             magnitude: data.magnitude,
@@ -2434,8 +2457,7 @@ function handleJianTsunamiData(data, isInitial) {
         timeInfo: { updateDate: formatJianTime(data.originTime) },
         forecasts: [],
         waterLevelMonitoring: [],
-        // 公报正文，parseTsunamiData 在无沿岸预报时优先展示该文本
-        description: data.description || ""
+        description: description
     };
 
     parseTsunamiData(adaptedData, "jian", isInitial);
@@ -2753,6 +2775,27 @@ function handleWhewsTsunamiData(msg) {
 }
 
 /**
+ * 判断气象预警级别
+ * 优先按颜色词识别（红色/橙色/黄色/蓝色），没有颜色词时再按级别数字
+ * 级别数字需带边界，避免 “III级” 被 “I级” 误判成红色
+ * @param {string} text - 标题/正文
+ * @returns {string} - 红色/橙色/黄色/蓝色/默认
+ */
+function detectWeatherLevel(text) {
+    const content = String(text || "");
+    if (/红色/.test(content)) return "红色";
+    if (/橙色/.test(content)) return "橙色";
+    if (/黄色/.test(content)) return "黄色";
+    if (/蓝色/.test(content)) return "蓝色";
+
+    if (/Ⅰ级|\bI级/i.test(content)) return "红色";
+    if (/Ⅱ级|\bII级/i.test(content)) return "橙色";
+    if (/Ⅲ级|\bIII级/i.test(content)) return "黄色";
+    if (/Ⅳ级|\bIV级/i.test(content)) return "蓝色";
+    return "默认";
+}
+
+/**
  * 处理WHEWS气象预警数据
  * WHEWS气象预警格式可能包含：id, headline, description, effective, updateTime, level/severity
  */
@@ -2777,16 +2820,11 @@ function handleWhewsWeatherData(msg) {
     if (dedupKey === lastWeather) return;
     lastWeather = dedupKey;
     
-    console.log(`✅ 收到WHEWS气象预警：${headline}`);
+    console.log(`✅ 收到气象预警：${headline}`);
     
-    // 颜色判断
-    let level = "默认";
-    const combined = headline + ((d.level || d.severity || ""));
-    if (/红色|I级|red/i.test(combined)) level = "红色";
-    else if (/橙色|II级|orange/i.test(combined)) level = "橙色";
-    else if (/黄色|III级|yellow/i.test(combined)) level = "黄色";
-    else if (/蓝色|IV级|blue/i.test(combined)) level = "蓝色";
-    
+    // 颜色判断：颜色词优先，没有颜色词时按级别数字
+    const level = detectWeatherLevel(headline + (d.level || d.severity || ""));
+
     const targetColor = colorMap[level];
     dom.weatherTag.style.backgroundColor = targetColor;
     
@@ -3718,6 +3756,8 @@ function classifyErrorByCode(code) {
             return ERROR_TYPES.CONNECTION_REFUSED; // WHEWS令牌无效
         case 4503:
             return ERROR_TYPES.SERVER_UNAVAILABLE; // WHEWS鉴权服务临时不可用，稍后自动重连
+        case 4008:
+            return ERROR_TYPES.SERVER_UNAVAILABLE; // WHEWS令牌连接数超限，关闭多余连接后自动重试
         default:
             // 未知的关闭码也归类为网络问题（保守策略）
             return ERROR_TYPES.NETWORK;
@@ -3804,10 +3844,14 @@ function updateDataSourceStatus(source, closeCode, reconnectCount) {
  * @param {string} source - 数据源标识
  */
 function markDataSourceConnected(source) {
-    if (!dataSourceStatus[source]) return;
-    
+    const status = dataSourceStatus[source];
+    if (!status) return;
+
+    // 已处于正常连接状态时不重复处理，避免每条业务数据都打印“数据源已连接”
+    if (status.connected && status.errorType === null) return;
+
     // 记录连接前是否处于错误状态，用于清除该数据源的错误提示
-    const hadError = dataSourceStatus[source].errorType !== null;
+    const hadError = status.errorType !== null;
     
     dataSourceStatus[source] = {
         connected: true,
@@ -4032,6 +4076,349 @@ function startNetworkMonitor() {
     window.addEventListener('offline', handleOfflineEvent);
     
     console.log('✅ 网络状态监听器已启动');
+}
+
+// ==================== 启动状态提示 ====================
+
+/**
+ * 启动时立即显示运行状态页，并在约 4 秒内完成更新/密钥/初始化判定
+ * 状态展示完后恢复普通页面，且本次会话不再显示该页
+ */
+function startStartupStatus() {
+    // 配置中显式设为 false 时跳过启动状态页
+    if (CONFIG.PAGE_ENABLED[STATUS_PAGE] === false) return;
+
+    CONFIG.PAGE_ENABLED[STATUS_PAGE] = true;
+
+    clearAllTimer();
+    isForcedShow = true;
+    isScrolling = false;
+    curScrollingLines = [];
+
+    // 无过渡直接切到状态页，避免启动时先闪一下第一页
+    dom.wrap.style.transition = "none";
+    dom.wrap.style.transform = `translate3d(0, ${-100 * STATUS_PAGE}%, 0)`;
+    dom.wrap.style.webkitTransform = `translate3d(0, ${-100 * STATUS_PAGE}%, 0)`;
+    dom.wrap.offsetWidth;
+    dom.wrap.style.transition = "";
+
+    currentPage = STATUS_PAGE;
+    renderContent(STATUS_PAGE, false, "正在检查更新与运行状态...", "", "#fff");
+
+    const updatePromise = checkForUpdates();
+    const delay = Math.max(0, Number(CONFIG.STATUS_CHECK_DELAY) || 0);
+    Promise.all([updatePromise, new Promise(resolve => setTimeout(resolve, delay))])
+        .then(finishStartupStatus)
+        .catch(err => {
+            console.warn('⚠️ 启动状态检查失败', err);
+            finishStartupStatus();
+        });
+}
+
+/**
+ * 状态判定完成：显示检查结果，之后按普通页面规则翻页
+ * 内容过长时等滚动完整播放完再翻页
+ */
+function finishStartupStatus() {
+    if (statusPageShown) return;
+    statusPageShown = true;
+
+    // 期间已有真实预警接管页面，直接禁用状态页
+    if (currentPage !== STATUS_PAGE) {
+        CONFIG.PAGE_ENABLED[STATUS_PAGE] = false;
+        return;
+    }
+
+    const line = buildStatusLine();
+
+    // 交给普通页面逻辑处理：短内容等待 NO_OVERFLOW_DELAY，长内容滚动完再翻页
+    isForcedShow = false;
+    renderContent(STATUS_PAGE, false, line, "", "#fff");
+
+    // 本次会话不再显示状态页；当前页会在滚动结束或停留时间到达后正常翻走
+    CONFIG.PAGE_ENABLED[STATUS_PAGE] = false;
+    console.log(`ℹ️ 运行状态：${line}`);
+}
+
+/**
+ * 通过 GitHub Releases API 检查最新正式版
+ * 任意失败都不会影响正常预警显示
+ */
+async function checkForUpdates() {
+    if (!CONFIG.UPDATE_CHECK) {
+        updateCheckState = { status: "disabled", latest: "", url: "", error: null };
+        return updateCheckState;
+    }
+
+    const api = CONFIG.UPDATE_API || "https://api.github.com/repos/WinHCD/OBS-EEW-Subtitles/releases?per_page=20";
+    const controller = new AbortController();
+    const timeoutTimer = setTimeout(() => controller.abort(), 6000);
+
+    try {
+        const res = await fetch(api, {
+            headers: { "Accept": "application/vnd.github+json" },
+            cache: "no-store",
+            signal: controller.signal
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const data = await res.json();
+        const releases = Array.isArray(data) ? data : [data];
+        let best = null;
+        releases.forEach(rel => {
+            if (!rel || rel.draft) return;
+            const tag = String(rel.tag_name || rel.name || "").replace(/^v/i, "").trim();
+            if (!tag) return;
+            if (!best || compareVersions(tag, best.latest) > 0) {
+                best = { latest: tag, url: rel.html_url || "" };
+            }
+        });
+        if (!best) throw new Error("未找到可用发行版");
+
+        const hasUpdate = compareVersions(best.latest, CONFIG.APP_VERSION) > 0;
+        updateCheckState = {
+            status: hasUpdate ? "update" : "latest",
+            latest: best.latest,
+            url: best.url,
+            error: null
+        };
+        console.log(hasUpdate
+            ? `✅ 发现新版本 v${best.latest}（当前 v${CONFIG.APP_VERSION}）`
+            : `✅ 已是最新版本 v${CONFIG.APP_VERSION}`);
+    } catch (err) {
+        const message = err && err.name === "AbortError" ? "请求超时" : ((err && err.message) || "检查失败");
+        updateCheckState = { status: "error", latest: "", url: "", error: message };
+        console.warn(`⚠️ 更新检查失败：${message}`);
+    } finally {
+        clearTimeout(timeoutTimer);
+    }
+    return updateCheckState;
+}
+
+/**
+ * 比较版本号，支持 1.4.3 / 1.4.3.a1 / v1.4.3 形式
+ * @returns {number} a>b 返回 1，a<b 返回 -1，相等返回 0
+ */
+function compareVersions(a, b) {
+    const split = v => String(v || "").replace(/^v/i, "").trim().split(".").filter(Boolean);
+    const pa = split(a), pb = split(b);
+    const len = Math.max(pa.length, pb.length);
+
+    for (let i = 0; i < len; i++) {
+        const rawA = pa[i], rawB = pb[i];
+        const sa = rawA === undefined ? "0" : rawA;
+        const sb = rawB === undefined ? "0" : rawB;
+        const ma = sa.match(/^(\d+)(.*)$/);
+        const mb = sb.match(/^(\d+)(.*)$/);
+        if (!ma || !mb) {
+            // 非纯数字段（如 a1、beta）：缺少该段视为正式版，正式版更新
+            if (rawA === undefined && rawB !== undefined) return 1;
+            if (rawB === undefined && rawA !== undefined) return -1;
+            if (sa === sb) continue;
+            return sa > sb ? 1 : -1;
+        }
+
+        const na = Number(ma[1]), nb = Number(mb[1]);
+        if (na !== nb) return na > nb ? 1 : -1;
+
+        const ra = ma[2] || "", rb = mb[2] || "";
+        if (ra !== rb) {
+            if (!ra) return 1;  // 正式版优先于预发布版
+            if (!rb) return -1;
+            return ra > rb ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * 简单字符串哈希，用于识别 Jian 长期 Token 是否变更（不保存 Token 本身）
+ */
+function hashToken(token) {
+    let hash = 5381;
+    for (let i = 0; i < token.length; i++) {
+        hash = ((hash << 5) + hash) ^ token.charCodeAt(i);
+    }
+    return (hash >>> 0).toString(36);
+}
+
+/**
+ * 获取 Jian 长期 Token 的首次使用时间
+ * 官方未提供查询接口，只能按首次使用时间估算到期
+ */
+function getJianTokenFirstSeen(token) {
+    const storeKey = "eew_jian_token_first_seen";
+    const now = Date.now();
+    try {
+        const fingerprint = hashToken(token);
+        const raw = localStorage.getItem(storeKey);
+        if (raw) {
+            const saved = JSON.parse(raw);
+            if (saved && saved.fp === fingerprint && Number(saved.firstSeen) > 0) {
+                return Number(saved.firstSeen);
+            }
+        }
+        localStorage.setItem(storeKey, JSON.stringify({ fp: fingerprint, firstSeen: now }));
+        return now;
+    } catch (e) {
+        // OBS/浏览器禁用本地存储时无法估算到期时间
+        return 0;
+    }
+}
+
+/**
+ * 解析接口返回的到期时间（支持秒级/毫秒级时间戳和日期字符串）
+ */
+function parseExpireTime(value) {
+    if (value === undefined || value === null || value === "") return 0;
+    const text = String(value).trim();
+    if (/^\d+$/.test(text)) {
+        const num = Number(text);
+        if (!isFinite(num) || num <= 0) return 0;
+        return num > 1e12 ? num : num * 1000;
+    }
+    const time = new Date(text).getTime();
+    return isNaN(time) ? 0 : time;
+}
+
+/**
+ * 估算 Jian 长期 Token 到期时间
+ * 优先使用换票接口返回的 refresh_expires_at（Unix 秒）或剩余分钟字段，
+ * 未获取到接口信息时按首次使用时间 + 官方 180 天有效期估算
+ * @returns {{at:number, estimated:boolean}} 到期时刻与是否为估算值
+ */
+function getJianTokenExpireEstimate() {
+    const token = (CONFIG.JIAN_REFRESH_TOKEN || "").trim();
+    if (!token) return { at: 0, estimated: false };
+
+    const info = jianAuthInfo || {};
+    const direct = parseExpireTime(info.refresh_expires_at);
+    if (direct) return { at: direct, estimated: false };
+
+    const expiresMin = Number(info.refresh_expires_after_min || info.expires_after_min);
+    if (expiresMin > 0) return { at: Date.now() + expiresMin * 60 * 1000, estimated: false };
+
+    const firstSeen = getJianTokenFirstSeen(token);
+    if (!firstSeen) return { at: 0, estimated: false };
+    const validDays = Number(CONFIG.JIAN_TOKEN_VALID_DAYS) || 180;
+    return { at: firstSeen + validDays * ONE_DAY, estimated: true };
+}
+
+/**
+ * 获取 Jian 密钥状态（只描述状态，不展示 Token 内容）
+ */
+function getJianKeyState(required) {
+    const token = (CONFIG.JIAN_REFRESH_TOKEN || "").trim();
+    if (!token) return { text: "未配置", level: required ? "error" : "neutral" };
+    if (jianAuthFailed) return { text: "无效或账号受限", level: "error" };
+
+    const expireAt = getJianTokenExpireEstimate();
+    if (expireAt.at) {
+        const days = Math.ceil((expireAt.at - Date.now()) / ONE_DAY);
+        if (days < 0) return { text: "已过期", level: "error", expireAt: expireAt.at };
+        const warnDays = Number(CONFIG.KEY_EXPIRE_WARN_DAYS) || 7;
+        if (days <= warnDays) return { text: `即将到期（约剩 ${days} 天）`, level: "warn", expireAt: expireAt.at };
+        const prefix = expireAt.estimated ? "预计 " : "";
+        return { text: `正常（${prefix}${formatJianTime(expireAt.at).slice(0, 10)} 到期）`, level: "ok", expireAt: expireAt.at };
+    }
+    return { text: "正常", level: "ok" };
+}
+
+/**
+ * 获取 WHEWS 密钥状态（WAuth 未提供到期时间，仅显示配置与鉴权结果）
+ */
+function getWhewsKeyState(required) {
+    const token = (CONFIG.WHEWS_TOKEN || "").trim();
+    if (!token) return { text: "未配置", level: required ? "error" : "neutral" };
+    if (whewsAuthFailed) return { text: "鉴权失败或已被封禁", level: "error" };
+    return { text: "正常", level: "ok" };
+}
+
+/**
+ * 收集初始化异常
+ * 只统计明确的错误状态，避免把正常的连接中误判为异常
+ */
+function collectInitIssues() {
+    const issues = [];
+    if (!navigator.onLine) issues.push("网络未连接");
+
+    const mainSource = CONFIG.DATA_SOURCE || "wolfx";
+    const mainStatus = dataSourceStatus[mainSource];
+    if (mainStatus && !mainStatus.connected &&
+        mainStatus.errorType && mainStatus.errorType !== ERROR_TYPES.NORMAL_CLOSE) {
+        issues.push(mainStatus.errorMessage || `${mainSource} 连接异常`);
+    }
+
+    const intStatus = dataSourceStatus.intensity;
+    if (intStatus && !intStatus.connected &&
+        intStatus.errorType && intStatus.errorType !== ERROR_TYPES.NORMAL_CLOSE) {
+        issues.push(intStatus.errorMessage || "烈度速报连接异常");
+    }
+
+    return [...new Set(issues.filter(Boolean))];
+}
+
+/**
+ * 收集需要提醒的密钥问题
+ * 未配置/鉴权失败已由初始化异常覆盖，这里只补充到期预警
+ */
+function getKeyWarnings() {
+    const warnings = [];
+    const mainSource = CONFIG.DATA_SOURCE || "wolfx";
+    const jianRequired = mainSource === "jian" || getIntensitySourceMode() === "jian";
+    const jian = getJianKeyState(jianRequired);
+
+    if (jianRequired && (jian.level === "warn" || jian.text === "已过期")) {
+        warnings.push(`Jian 长期 Token ${jian.text}`);
+    }
+
+    return [...new Set(warnings)];
+}
+
+/**
+ * 构建单行状态文本
+ */
+function buildStatusLine() {
+    const current = CONFIG.APP_VERSION || "未知";
+    let updateText;
+    switch (updateCheckState.status) {
+        case "update":
+            updateText = `发现新版本 v${updateCheckState.latest}（当前 v${current}）`;
+            break;
+        case "latest":
+            updateText = `已是最新 v${current}`;
+            break;
+        case "disabled":
+            updateText = `更新检查已关闭（当前 v${current}）`;
+            break;
+        case "error":
+            updateText = `更新检查失败（${updateCheckState.error}），当前 v${current}`;
+            break;
+        default:
+            updateText = `正在检查新版本（当前 v${current}）`;
+    }
+
+    const mainSource = CONFIG.DATA_SOURCE || "wolfx";
+    const jianRequired = mainSource === "jian" || getIntensitySourceMode() === "jian";
+    const jian = getJianKeyState(jianRequired);
+    const whews = getWhewsKeyState(mainSource === "whews");
+    const mainNames = { wolfx: "Wolfx", whews: "WHEWS", jian: "Jian" };
+    const intensitySource = isJianIntensitySource() ? "Jian" : "NowQuake";
+    const mainStatus = dataSourceStatus[mainSource];
+    const intStatus = dataSourceStatus.intensity;
+
+    const issues = [...new Set([...collectInitIssues(), ...getKeyWarnings()])];
+    const parts = [
+        updateText,
+        `密钥 Jian ${jian.text}`,
+        `WHEWS ${whews.text}`,
+        `主数据源 ${mainNames[mainSource] || mainSource} ${mainStatus && mainStatus.connected ? "已连接" : "未连接"}`,
+        `烈度速报 ${intensitySource} ${intStatus && intStatus.connected ? "已连接" : "未连接"}`,
+        navigator.onLine ? "网络正常" : "网络离线"
+    ];
+
+    if (issues.length) return `【异常】${issues.join("；")}｜${parts.join("｜")}`;
+    return `【状态】${parts.join("｜")}`;
 }
 
 window.onbeforeunload=()=>{
